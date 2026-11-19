@@ -1397,6 +1397,16 @@ std::vector<cb_rec_t> collect(Alloc& a, uint64_t start, uint64_t size)
     recs.push_back({o, l, found});
   };
   a._try_remove_from_tree(start, size, cb);
+
+  // The callback records must be ordered, non-empty and tile the query
+  // [start, start + size) exactly, with no gap and no overlap.
+  uint64_t next = start;
+  for (const auto& r : recs) {
+    EXPECT_EQ(next, r.offset) << "records must be contiguous and ordered";
+    EXPECT_GT(r.length, 0u) << "zero-length callback record";
+    next += r.length;
+  }
+  EXPECT_EQ(start + size, next) << "records must cover the whole query";
   return recs;
 }
 
@@ -1405,6 +1415,39 @@ std::vector<extent_t> extents(Alloc& a)
 {
   std::vector<extent_t> out;
   a.foreach([&](uint64_t o, uint64_t l) { out.push_back({o, l}); });
+  return out;
+}
+
+// Runs [100,200) and [300,350) in 64 KiB units: the common fixture for the
+// single-leaf cases below.
+void init_two_runs(TestBtreeAllocator& a)
+{
+  a.init_add_free(100 * _64k, 100 * _64k);
+  a.init_add_free(300 * _64k, 50 * _64k);
+}
+
+// Lay down `n` disjoint 64 KiB free runs separated by 64 KiB busy gaps:
+// run i occupies [2*i*_64k, (2*i+1)*_64k).  A btree_map<uint64_t, uint64_t>
+// holds 15 values per node (TargetNodeSize is 256 bytes), so 16 runs already
+// split the root into two leaves, ~40 runs give several leaves, and ~250
+// runs need a three-level tree (two levels hold at most 16*15 = 240 values).
+void init_alternating_runs(TestBtreeAllocator& a, int n)
+{
+  for (int i = 0; i < n; ++i) {
+    a.init_add_free(2ull * i * _64k, _64k);
+  }
+}
+
+// Free extents left after removing whole runs [lo, hi] from the layout built
+// by init_alternating_runs().
+std::vector<extent_t> runs_except(int n, int lo, int hi)
+{
+  std::vector<extent_t> out;
+  for (int i = 0; i < n; ++i) {
+    if (i < lo || i > hi) {
+      out.push_back({2ull * i * _64k, _64k});
+    }
+  }
   return out;
 }
 
@@ -1542,4 +1585,500 @@ TEST(BtreeAllocator, try_remove_entirely_past_free_runs)
   EXPECT_EQ((std::vector<extent_t>{
     {0, 10 * _64k}, {20 * _64k, 10 * _64k},
   }), extents(a));
+}
+
+// ====================================================================
+// _try_remove_from_tree: single-leaf coverage.
+// Fixture for the tests below: runs [100,200) and [300,350) in 64 KiB units.
+// ====================================================================
+
+// Query starts before the run and ends inside it: the leading part is not
+// free, and the run is trimmed on its right edge.
+TEST(BtreeAllocator, try_remove_query_starting_before_run)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 50 * _64k, 100 * _64k); // [50, 150)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {50 * _64k, 50 * _64k, false}, // [50, 100)
+                {100 * _64k, 50 * _64k, true}, // [100, 150)
+            }),
+            recs);
+  EXPECT_EQ(50u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {150 * _64k, 50 * _64k},
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query starts in the gap before the first run, covers that run completely
+// and ends in the gap before the second run: leading gap, whole-run erase
+// and trailing gap in a single call.
+TEST(BtreeAllocator, try_remove_whole_run_with_gaps_on_both_sides)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 80 * _64k, 130 * _64k); // [80, 210)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {80 * _64k, 20 * _64k, false}, // [80, 100)
+                {100 * _64k, 100 * _64k, true}, // [100, 200)
+                {200 * _64k, 10 * _64k, false}, // [200, 210)
+            }),
+            recs);
+  EXPECT_EQ(100u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query lives entirely in the gap between the two runs.  lower_bound() does
+// return a run (not end()), but it starts past the query end: the early
+// "nothing intersects" return must still fire and the tree must be untouched.
+TEST(BtreeAllocator, try_remove_query_inside_gap)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 210 * _64k, 10 * _64k); // [210, 220)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {210 * _64k, 10 * _64k, false},
+            }),
+            recs);
+  EXPECT_EQ(0u, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 100 * _64k},
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query ends exactly where the gap after the first run starts: the run's
+// end is exclusive, so nothing is free in [200, 300).
+TEST(BtreeAllocator, try_remove_query_touching_run_end)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 200 * _64k, 100 * _64k); // [200, 300)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {200 * _64k, 100 * _64k, false},
+            }),
+            recs);
+  EXPECT_EQ(0u, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 100 * _64k},
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query ends exactly where the first run starts: again no overlap because
+// the query end is exclusive.
+TEST(BtreeAllocator, try_remove_query_touching_run_start)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 50 * _64k, 50 * _64k); // [50, 100)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {50 * _64k, 50 * _64k, false},
+            }),
+            recs);
+  EXPECT_EQ(0u, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 100 * _64k},
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query matches a run exactly, and that run is not the first one: the
+// lookup must land on the run's own key.
+TEST(BtreeAllocator, try_remove_exact_run)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 300 * _64k, 50 * _64k); // [300, 350)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {300 * _64k, 50 * _64k, true},
+            }),
+            recs);
+  EXPECT_EQ(50u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 100 * _64k},
+            }),
+            extents(a));
+}
+
+// Query starts in the gap before the run and ends exactly at the run's end.
+TEST(BtreeAllocator, try_remove_query_ending_at_run_end)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 50 * _64k, 150 * _64k); // [50, 200)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {50 * _64k, 50 * _64k, false}, // [50, 100)
+                {100 * _64k, 100 * _64k, true}, // [100, 200)
+            }),
+            recs);
+  EXPECT_EQ(100u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Query sits inside the *last* run: lower_bound() returns end() and only the
+// predecessor step can find the overlapping run.
+TEST(BtreeAllocator, try_remove_inside_last_run)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 320 * _64k, 10 * _64k); // [320, 330)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {320 * _64k, 10 * _64k, true},
+            }),
+            recs);
+  EXPECT_EQ(10u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 100 * _64k},
+                {300 * _64k, 20 * _64k},
+                {330 * _64k, 20 * _64k},
+            }),
+            extents(a));
+}
+
+// One call spanning both runs: found runs separated by not-found gaps, with
+// a leading and a trailing not-found segment.
+TEST(BtreeAllocator, try_remove_query_spanning_both_runs)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 50 * _64k, 350 * _64k); // [50, 400)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {50 * _64k, 50 * _64k, false}, // [50, 100)
+                {100 * _64k, 100 * _64k, true}, // [100, 200)
+                {200 * _64k, 100 * _64k, false}, // gap [200, 300)
+                {300 * _64k, 50 * _64k, true}, // [300, 350)
+                {350 * _64k, 50 * _64k, false}, // [350, 400)
+            }),
+            recs);
+  EXPECT_EQ(150u * _64k, before - a.get_free());
+  EXPECT_TRUE(extents(a).empty());
+}
+
+// An empty tree has nothing to intersect: one not-found record, no mutation.
+TEST(BtreeAllocator, try_remove_on_empty_tree)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+
+  auto recs = collect(a, 0, 10 * _64k);
+  EXPECT_EQ((std::vector<cb_rec_t>{{0, 10 * _64k, false}}), recs);
+  EXPECT_TRUE(extents(a).empty());
+  EXPECT_EQ(0u, a.get_free());
+}
+
+// Query covers every free run: the tree empties and the allocator must stay
+// usable afterwards.
+TEST(BtreeAllocator, try_remove_all_free_space)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  auto recs = collect(a, 0, 400 * _64k); // [0, 400)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {0, 100 * _64k, false},
+                {100 * _64k, 100 * _64k, true},
+                {200 * _64k, 100 * _64k, false},
+                {300 * _64k, 50 * _64k, true},
+                {350 * _64k, 50 * _64k, false},
+            }),
+            recs);
+  EXPECT_EQ(0u, a.get_free());
+  EXPECT_TRUE(extents(a).empty());
+
+  a.init_add_free(0, 10 * _64k);
+  EXPECT_EQ(10u * _64k, a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{{0, 10 * _64k}}), extents(a));
+}
+
+// ====================================================================
+// _try_remove_from_tree: multi-node (internal node) coverage.
+// Four sizes, each small enough to reason about by hand:
+//   16  runs: root leaf splits once (height 2, two leaves)
+//   40  runs: several leaves, query spans a leaf boundary
+//   40  runs: remove more than a node's worth of runs (underflow / merge)
+//   250 runs: three-level tree (a node holds 15 values, 16 children)
+// ====================================================================
+
+// 16 runs fill the root leaf (15 values) and the 16th insert splits it:
+// the tree is one internal root with two leaf children.  Removing runs
+// 4..11 straddles both leaves; the 8 remaining runs force the root to
+// collapse back into a single leaf.
+TEST(BtreeAllocator, try_remove_across_root_split)
+{
+  const int n_runs = 16;
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t start = 4 * 2 * _64k; // start of run 4
+  const uint64_t end = 11 * 2 * _64k + _64k; // end of run 11
+  const uint64_t before = a.get_free();
+
+  auto recs = collect(a, start, end - start);
+  const uint64_t freed = before - a.get_free();
+
+  // 8 found runs interleaved with 7 gaps.
+  ASSERT_EQ(15u, recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) {
+    EXPECT_EQ(i % 2 == 0, recs[i].found) << "record " << i;
+  }
+  EXPECT_EQ(start, recs.front().offset);
+  EXPECT_EQ(_64k, recs.front().length);
+  EXPECT_EQ(end - _64k, recs.back().offset);
+  EXPECT_EQ(_64k, recs.back().length);
+  EXPECT_EQ(8u * _64k, freed);
+  EXPECT_EQ(runs_except(n_runs, 4, 11), extents(a));
+}
+
+// 40 runs give several leaves.  Removing runs 10..19 spans a leaf boundary,
+// so the erase walk has to hop between nodes.
+TEST(BtreeAllocator, try_remove_spanning_leaves)
+{
+  const int n_runs = 40;
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t start = 10 * 2 * _64k; // start of run 10
+  const uint64_t end = 19 * 2 * _64k + _64k; // end of run 19
+  const uint64_t before = a.get_free();
+
+  auto recs = collect(a, start, end - start);
+  const uint64_t freed = before - a.get_free();
+
+  // 10 found runs interleaved with 9 gaps.
+  ASSERT_EQ(19u, recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) {
+    EXPECT_EQ(i % 2 == 0, recs[i].found) << "record " << i;
+  }
+  EXPECT_EQ(start, recs.front().offset);
+  EXPECT_EQ(_64k, recs.front().length);
+  EXPECT_EQ(end - _64k, recs.back().offset);
+  EXPECT_EQ(_64k, recs.back().length);
+  EXPECT_EQ(10u * _64k, freed);
+  EXPECT_EQ(runs_except(n_runs, 10, 19), extents(a));
+}
+
+// Removing 16 contiguous runs (more than one node can hold) guarantees that
+// at least one leaf is emptied completely, driving node underflow and a
+// merge with its siblings.
+TEST(BtreeAllocator, try_remove_emptying_a_leaf)
+{
+  const int n_runs = 40;
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t start = 12 * 2 * _64k; // start of run 12
+  const uint64_t end = 27 * 2 * _64k + _64k; // end of run 27
+  const uint64_t before = a.get_free();
+
+  auto recs = collect(a, start, end - start);
+  const uint64_t freed = before - a.get_free();
+
+  // 16 found runs interleaved with 15 gaps.
+  ASSERT_EQ(31u, recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) {
+    EXPECT_EQ(i % 2 == 0, recs[i].found) << "record " << i;
+  }
+  EXPECT_EQ(start, recs.front().offset);
+  EXPECT_EQ(_64k, recs.front().length);
+  EXPECT_EQ(end - _64k, recs.back().offset);
+  EXPECT_EQ(_64k, recs.back().length);
+  EXPECT_EQ(16u * _64k, freed);
+  EXPECT_EQ(runs_except(n_runs, 12, 27), extents(a));
+}
+
+// 250 runs need a three-level tree (two levels hold at most 16*15 = 240
+// values).  Removing runs 50..199 crosses many leaves and at least one
+// internal node, and drops the remaining 100 runs back to height 2.
+TEST(BtreeAllocator, try_remove_across_three_levels)
+{
+  const int n_runs = 250;
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t start = 50 * 2 * _64k; // start of run 50
+  const uint64_t end = 199 * 2 * _64k + _64k; // end of run 199
+  const uint64_t before = a.get_free();
+
+  auto recs = collect(a, start, end - start);
+  const uint64_t freed = before - a.get_free();
+
+  // 150 found runs interleaved with 149 gaps.
+  ASSERT_EQ(299u, recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) {
+    EXPECT_EQ(i % 2 == 0, recs[i].found) << "record " << i;
+  }
+  EXPECT_EQ(start, recs.front().offset);
+  EXPECT_EQ(_64k, recs.front().length);
+  EXPECT_EQ(end - _64k, recs.back().offset);
+  EXPECT_EQ(_64k, recs.back().length);
+  EXPECT_EQ(150u * _64k, freed);
+  EXPECT_EQ(runs_except(n_runs, 50, 199), extents(a));
+
+  // range_size_tree must still describe the same free set as range_tree:
+  // a 64 KiB allocation must succeed (this also hits _allocate's assert).
+  PExtentVector out;
+  EXPECT_EQ((int64_t)_64k,
+            a.allocate(_64k, block_size, _64k, (int64_t)-1, &out));
+}
+
+// Query lies entirely inside one free run (D branch: both edges trimmed) and
+// that run is the last entry of a *full* leaf.  Inserting the split-off right
+// segment therefore splits the leaf and promotes that last entry to the
+// parent.  A cached `rs` iterator is invalidated by the split, so
+// `emplace_hint(...); rs++;` reads a stale iterator (one past the node's value
+// array): this is the case the 2.4.13 analysis called out, and it must keep
+// using the iterator returned by emplace_hint().  A normal build may still pass
+// because the stale value is only read by the loop condition after
+// `start == end`; run under valgrind/ASan to make the invalid read visible.
+//
+// 15 runs exactly fill the root leaf (15 values); removing inside run 14
+// inserts the 16th value, which splits the root and promotes run 14.
+TEST(BtreeAllocator, try_remove_inside_run_forcing_leaf_split)
+{
+  const int n_runs = 15;         // fills the root leaf exactly
+  const int target = n_runs - 1; // last run = last entry of the full leaf
+  const uint64_t run_start = 2ull * target * _64k;
+  const uint64_t start = run_start + _64k / 4;
+  const uint64_t size = _64k / 2; // strictly inside the run
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, start, size);
+
+  // D branch: the whole query is free, so exactly one found record.
+  EXPECT_EQ((std::vector<cb_rec_t>{{start, size, true}}), recs);
+  EXPECT_EQ(size, before - a.get_free());
+
+  // The target run becomes [run_start, start) and [start+size, run_start+_64k).
+  auto ex = extents(a);
+  ASSERT_EQ((size_t)n_runs + 1, ex.size());
+  EXPECT_EQ((extent_t{run_start, _64k / 4}), ex[target]);
+  EXPECT_EQ((extent_t{start + size, _64k / 4}), ex[target + 1]);
+  EXPECT_EQ((extent_t{0, _64k}), ex.front());
+  EXPECT_EQ((extent_t{start + size, _64k / 4}), ex.back());
+
+  // range_size_tree must still describe the same free set as range_tree.
+  PExtentVector out;
+  EXPECT_EQ((int64_t)_64k,
+            a.allocate(_64k, block_size, _64k, (int64_t)-1, &out));
+}
+
+// ====================================================================
+// Known-failing regression cases.
+// Both currently expose the unfixed iterator-invalidation bug in
+// _try_remove_from_tree(): the walk must re-acquire the iterator after
+// _process_range_removal(), instead of reusing `rs` or a cached successor.
+// Until the fix lands these two tests hang (there is no assertion failure).
+// ====================================================================
+
+// Query starts inside the first run and ends in the gap past its end.  The
+// run is shrunk on its left edge and the walk must advance to the next run
+// (the gap), then stop at the query end.
+TEST(BtreeAllocator, try_remove_query_extending_past_run)
+{
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_two_runs(a);
+
+  const uint64_t before = a.get_free();
+  auto recs = collect(a, 150 * _64k, 100 * _64k); // [150, 250)
+
+  EXPECT_EQ((std::vector<cb_rec_t>{
+                {150 * _64k, 50 * _64k, true}, // [150, 200)
+                {200 * _64k, 50 * _64k, false}, // gap [200, 250)
+            }),
+            recs);
+  EXPECT_EQ(50u * _64k, before - a.get_free());
+  EXPECT_EQ((std::vector<extent_t>{
+                {100 * _64k, 50 * _64k},
+                {300 * _64k, 50 * _64k},
+            }),
+            extents(a));
+}
+
+// Long query that starts inside one run and ends inside another, crossing
+// ~1000 runs: exercises prev() across leaves, erase-return across leaves,
+// the left-edge trim of the first run followed by a continuation, and the
+// right-edge trim of the last run.
+TEST(BtreeAllocator, try_remove_query_spanning_many_nodes)
+{
+  const int n_runs = 2000;
+
+  TestBtreeAllocator a(g_ceph_context, device_size, block_size, "btree");
+  init_alternating_runs(a, n_runs);
+
+  const uint64_t start = 500 * 2 * _64k + _64k / 2; // inside run 500
+  const uint64_t end = 1500 * 2 * _64k + _64k / 2; // inside run 1500
+  const uint64_t before = a.get_free();
+
+  auto recs = collect(a, start, end - start);
+  const uint64_t freed = before - a.get_free();
+
+  // 1001 found segments (999 whole runs + two half runs) and 1000 gaps.
+  ASSERT_EQ(2001u, recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) {
+    EXPECT_EQ(i % 2 == 0, recs[i].found) << "record " << i;
+  }
+  EXPECT_EQ(start, recs.front().offset);
+  EXPECT_EQ(_64k / 2, recs.front().length);
+  EXPECT_EQ(end - _64k / 2, recs.back().offset);
+  EXPECT_EQ(_64k / 2, recs.back().length);
+  EXPECT_EQ(1000u * _64k, freed);
+
+  auto ex = extents(a);
+  ASSERT_EQ(1001u, ex.size());
+  EXPECT_EQ((extent_t{0, _64k}), ex.front());
+  EXPECT_EQ((extent_t{500 * 2 * _64k, _64k / 2}), ex[500]);
+  EXPECT_EQ((extent_t{end, _64k / 2}), ex[501]);
+  EXPECT_EQ((extent_t{1999 * 2 * _64k, _64k}), ex.back());
+
+  // range_size_tree must still describe the same free set as range_tree:
+  // a 64 KiB allocation must succeed (this also hits _allocate's assert).
+  PExtentVector out;
+  EXPECT_EQ((int64_t)_64k,
+            a.allocate(_64k, block_size, _64k, (int64_t)-1, &out));
 }

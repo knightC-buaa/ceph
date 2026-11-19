@@ -121,11 +121,27 @@ void BtreeAllocator::_add_to_tree(uint64_t start, uint64_t size)
   num_free += size;
 }
 
-void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
-  BtreeAllocator::range_tree_t::iterator& rs)
+// 前置条件（调用方保证）：
+//   - rs 指向空闲 run [rs->first, rs->second)，且
+//     rs->first <= start < end <= rs->second（区间非空，完整落在该 run 内）。
+//     下面的 left_over / right_over 用 != 判断，只有在此前提下才分别
+//     等价于 rs->first < start 和 end < rs->second。
+//   - 调用方需持有锁。
+// 行为：
+//   从入参 rs 指向的 run 中摘除 [start, end)：[rs->first, start) 与
+//   [end, rs->second) 非空则各保留为独立 run；两棵树同步增删，
+//   num_free 减去 end - start。
+// 后置条件（rs 是 in/out 参数）：
+//   rs 指向地址序上第一个起点 >= end 的 run；不存在则为 end()。
+//   这保证 _try_remove_from_tree() 的 do-while 每轮都从下一个待处理 run
+//   继续，不会重复处理已摘除的区间。
+__attribute__((optimize("O0"))) void BtreeAllocator::_process_range_removal(
+    uint64_t start, uint64_t end, BtreeAllocator::range_tree_t::iterator& rs)
 {
-  bool left_over = (rs->first != start);
-  bool right_over = (rs->second != end);
+  ceph_assert(rs != range_tree.end() && rs->first <= start && start < end &&
+              end <= rs->second);
+  bool left_over = (rs->first != start); // true 即 rs->first < start
+  bool right_over = (rs->second != end); // true 即 end < rs->second
 
   range_seg_t seg_whole{rs->first, rs->second};
   range_size_tree.erase(seg_whole);
@@ -141,7 +157,9 @@ void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
 
     // add the spin-off right seg
     range_seg_t seg_after{end, seg_whole.end};
-    range_tree.emplace_hint(rs, seg_after.start, seg_after.end);
+    // emplace_hint() may invalidate `rs` (node split/rebalance), so keep the
+    // iterator it returns instead of incrementing the stale one.
+    rs = range_tree.emplace_hint(rs, seg_after.start, seg_after.end);
     range_size_tree.emplace(seg_after);
   } else if (left_over) {
     // | left <|///////////|
@@ -149,16 +167,21 @@ void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
     rs->second = start;
     // insert the shrinked left seg back into size tree
     range_size_tree.emplace(seg_whole.start, start);
+    rs++;
   } else if (right_over) {
     // |//////////| right |
     // remove the whole seg from offset tree
-    range_tree.erase(rs);
+    rs = range_tree.erase(rs);
     // add the spin-off right seg
     range_seg_t seg_after{end, seg_whole.end};
-    range_tree.emplace(seg_after.start, seg_after.end);
+    auto ret = range_tree.emplace(seg_after.start, seg_after.end);
+    ceph_assert(ret.second);
+    // 让 rs 指向新插入的残余段 [end, seg_after.end)：它的起点就是 end，
+    // 且原 run 已擦除，故它是第一个起点 >= end 的 run，满足后置条件。
+    rs = ret.first;
     range_size_tree.emplace(seg_after);
   } else {
-    range_tree.erase(rs);
+    rs = range_tree.erase(rs);
   }
   num_free -= (end - start);
 }
@@ -179,23 +202,71 @@ void BtreeAllocator::_remove_from_tree(uint64_t start, uint64_t size)
   ceph_assert(rs->first <= start);
   ceph_assert(rs->second >= end);
 
+  // in this call, rs is guaranteed to contain [start, end)
   _process_range_removal(start, end, rs);
 }
 
-void BtreeAllocator::_try_remove_from_tree(uint64_t start, uint64_t size,
-  std::function<void(uint64_t, uint64_t, bool)> cb)
+/*
+ * TEMP: 本地练习用的语义草稿，提交前删除。
+ *
+ * 尝试从空闲集合中移除 [start, start + size)。
+ *
+ * 查询区间从左到右被切分成连续的片段，每个片段调用一次
+ * cb(offset, length, found)；这些片段恰好完整覆盖查询区间
+ * （长度之和等于 size，无空洞、无重叠）。
+ *   - found == true ：该片段原本是空闲的，且已从 range_tree /
+ *                     range_size_tree 中删除（num_free 相应减少）；
+ *   - found == false：该片段不是空闲的；两棵树保持不变。
+ * 没有失败模式：无法移除的部分只会上报，而不会被拒绝。
+ * 调用方必须持有锁。
+ */
+__attribute__((optimize("O0"))) void BtreeAllocator::_try_remove_from_tree(
+    uint64_t start, uint64_t size,
+    std::function<void(uint64_t, uint64_t, bool)> cb)
 {
   uint64_t end = start + size;
 
   ceph_assert(size != 0);
 
-  auto rs = range_tree.find(start);
+  // 记号：查询区间为 [start, end)，其中 end = start + size（size > 0）；
+  // 空闲 run 记作 [F, B)（F/B 取 front/back 首字母，右端开）。
+  // 目标：把 rs 定位到地址序上第一个与 [start, end) 相交的 run。
 
+  // lower_bound(start) 返回第一个满足 F >= start 的 run，记作 [F_0, B_0)，
+  // 故必有 start <= F_0；不存在则为 end()。
+  auto rs = range_tree.lower_bound(start);
+
+  // rs != begin() 时，其前驱 [F_-1, B_-1) 是唯一可能"起点在 start 之前、
+  // 又伸进查询区间"的 run：只要 B_-1 > start 就回退一步。
+  // 按 start 的位置分四种情形：
+  //   case 1  F_-1 < start < B_-1    start 在前驱 run 内部   -> rs = 前驱
+  //   case 2  B_-1 <= start <= F_0   start 落在两 run 之间   -> rs 不动（start == F_0 为边界）
+  //   case 3  rs == end()            start 在所有 run 之后   -> rs 不动，下面提前return
+  //   case 4  rs == begin()          没有前驱, start <= F_0  -> rs 不动（见下方）
+  if (rs != range_tree.begin()) {
+    auto prev = std::prev(rs);
+    if (prev->second > start) {
+      rs = prev; // case 1
+    }
+  }
+  // case 4 说明：rs == begin() 时不存在前驱，start 或落在首 run 之前、
+  // 或正好压在首 run 起点；空树时 begin() == end()，与 case 3 合并处理。
+
+  // 没有 run 与 [start, end) 相交：整个查询区间作为一段非空闲上报并返回。
+  // 覆盖以下情形：
+  //   - case 3：rs == end()，start 在所有 run 之后；
+  //   - case 2 且 F_0 >= end（记作 case 2.1）：end 没够到下一个 run；
+  //   - case 4 且 F_0 >= end：整个查询都在首 run 之前。
   if (rs == range_tree.end() || rs->first >= end) {
     cb(start, size, false);
     return;
   }
 
+  // 能走到这里说明存在交叠，即 case 1、case 2.2（case 2 且 F_0 < end）
+  // 或 case 4 且 F_0 < end。
+  // 下面按地址向后逐段处理：空闲片段从两棵树中
+  // 摘除并回调 found = true，非空闲片段只回调 found = false，直到
+  // [start, end) 被完整覆盖。
   do {
 
     //FIXME: this is apparently wrong since _process_range_removal might
@@ -203,19 +274,21 @@ void BtreeAllocator::_try_remove_from_tree(uint64_t start, uint64_t size,
     // Not a big deal so far since this method is not in use - it's called
     // when making Hybrid allocator from a regular one. Which isn't an option
     // for BtreeAllocator for now.
-    auto next_rs = rs;
-    ++next_rs;
-
+    // start 可能还在 rs 起点之前：首轮是 case 2.2 / case 4 的缝隙，
+    // 之后是相邻两个 run 之间的缝隙。先把 [start, rs->first) 作为非空闲段
+    // 上报，再把 start 夹到 rs 起点，从而保证 F <= start（不会左伸出）。
     if (start < rs->first) {
       cb(start, rs->first - start, false);
       start = rs->first;
     }
+
+    // 取 rs->second 与查询终点 end 的较小值，保证 range_end <= B
+    // （不会右伸出）；结合上面的夹紧，[F, B) 必然覆盖 [start, range_end)，
+    // 这正是 _process_range_removal() 要求的前置条件。
     auto range_end = std::min(rs->second, end);
     _process_range_removal(start, range_end, rs);
     cb(start, range_end - start, true);
     start = range_end;
-
-    rs = next_rs;
   } while (rs != range_tree.end() && rs->first < end && start < end);
   if (start < end) {
     cb(start, end - start, false);
